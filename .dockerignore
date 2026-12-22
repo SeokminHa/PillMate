@@ -1,0 +1,8 @@
+.git
+node_modules
+dist
+server_dist
+.expo
+.env
+.env.*
+attached_assets

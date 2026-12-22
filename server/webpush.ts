@@ -19,7 +19,7 @@ export async function initWebPush(): Promise<void> {
     await getOrCreateSetting("vapid", () => JSON.stringify(webpush.generateVAPIDKeys())),
   );
   publicKey = keys.publicKey;
-  const domain = process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
+  const domain = process.env.PUBLIC_DOMAIN || process.env.RAILWAY_PUBLIC_DOMAIN || process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
   webpush.setVapidDetails(`https://${domain || "pillmate.example"}`, keys.publicKey, keys.privateKey);
 }
 

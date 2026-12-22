@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { pool } from "./db";
 
 // Additive only. `drizzle-kit push` is avoided because it wants to drop the
@@ -40,7 +42,15 @@ const STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS app_settings (key text PRIMARY KEY, value text NOT NULL)`,
 ];
 
+async function createSchemaIfEmpty(): Promise<void> {
+  const { rows } = await pool.query(`SELECT to_regclass('public.users') AS users`);
+  if (rows[0].users) return;
+  const file = path.resolve(process.cwd(), "migrations", "0000_init.sql");
+  await pool.query(`BEGIN; ${fs.readFileSync(file, "utf-8")}; COMMIT;`);
+}
+
 export async function migrate(): Promise<void> {
+  await createSchemaIfEmpty();
   for (const statement of STATEMENTS) await pool.query(statement);
 }
 
