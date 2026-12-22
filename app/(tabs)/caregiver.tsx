@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View, ScrollView, Platform, Pressable, TextInput, Alert, ActivityIndicator, RefreshControl } from "react-native";
+import { StyleSheet, Text, View, ScrollView, Platform, Pressable, TextInput, ActivityIndicator, RefreshControl } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import Animated, { FadeInDown, FadeIn } from "react-native-reanimated";
@@ -10,6 +10,8 @@ import { useLanguage } from "@/contexts/LanguageContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest, getApiUrl } from "@/lib/query-client";
 import { fetch } from "expo/fetch";
+import { Alert } from "@/lib/alert";
+import CareSection from "@/components/CareSection";
 
 interface ConnectionData {
   id: string;
@@ -89,8 +91,6 @@ export default function CaregiverScreen() {
   const [editingId, setEditingId] = useState(false);
   const [idInput, setIdInput] = useState("");
   const [savingId, setSavingId] = useState(false);
-  const [newGroupName, setNewGroupName] = useState("");
-  const [creatingGroup, setCreatingGroup] = useState(false);
   const [inviteGroupId, setInviteGroupId] = useState<string | null>(null);
   const [inviteUsername, setInviteUsername] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -259,12 +259,6 @@ export default function CaregiverScreen() {
   }, [loadAll]);
 
   const handleRemove = (connId: string, label: string) => {
-    if (Platform.OS === "web") {
-      if (typeof window !== "undefined" && window.confirm(`${label}\n\n${t("disconnectConfirm")}`)) {
-        doRemove(connId);
-      }
-      return;
-    }
     Alert.alert(label, t("disconnectConfirm"), [
       { text: t("cancel"), style: "cancel" },
       { text: t("confirm"), style: "destructive", onPress: () => doRemove(connId) },
@@ -272,35 +266,17 @@ export default function CaregiverScreen() {
   };
 
   const handlePillMessage = async (toUserId: string, item: SummaryItem) => {
-    const type = item.taken ? "praise" : "reminder";
-    const message = item.taken ? t("goodJobMsg") : t("dontForgetMsg");
     try {
       await apiRequest("POST", "/api/nudges", {
         toUserId,
-        type,
+        type: "reminder",
         medicationName: item.name,
-        message,
+        message: t("dontForgetMsg"),
       });
       if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       showToast(t("messageSent"));
     } catch {
       showToast(t("error"));
-    }
-  };
-
-  const handleCreateGroup = async () => {
-    const name = newGroupName.trim();
-    if (!name || creatingGroup) return;
-    setCreatingGroup(true);
-    try {
-      await apiRequest("POST", "/api/groups", { name });
-      setNewGroupName("");
-      showToast(t("confirm"));
-      loadAll();
-    } catch {
-      showToast(t("error"));
-    } finally {
-      setCreatingGroup(false);
     }
   };
 
@@ -422,6 +398,8 @@ export default function CaregiverScreen() {
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.primary} colors={[Colors.primary]} />
         }
       >
+        <CareSection />
+
         <View style={styles.idCard}>
           <View style={{ flex: 1 }}>
             <Text style={styles.idLabel}>{t("myId")}</Text>
@@ -615,11 +593,6 @@ export default function CaregiverScreen() {
                       <View style={{ flex: 1 }}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                           <Text style={styles.personName}>{displayName}</Text>
-                          {summary?.streak ? (
-                            <View style={styles.friendStreak}>
-                              <Text style={styles.friendStreakText}>🔥 {summary.streak}</Text>
-                            </View>
-                          ) : null}
                         </View>
                         <Text style={styles.personTz}>{other.displayName} · {tzLabel}</Text>
                       </View>
@@ -683,19 +656,19 @@ export default function CaregiverScreen() {
                                       {item.taken ? t("pillTaken") : t("pillNotTaken")}
                                     </Text>
                                   </View>
-                                  <Pressable
+                                  {!item.taken && <Pressable
                                     style={({ pressed }) => [
                                       styles.msgBtn,
-                                      { backgroundColor: item.taken ? Colors.success : Colors.warning },
+                                      { backgroundColor: Colors.warning },
                                       pressed && { opacity: 0.85 },
                                     ]}
                                     onPress={() => handlePillMessage(other.id, item)}
                                     testID={`pill-msg-${item.medicationId}`}
                                   >
                                     <Text style={styles.msgBtnText}>
-                                      {item.taken ? `👏 ${t("sendGoodJob")}` : `💊 ${t("sendDontForget")}`}
+                                      {`💊 ${t("sendDontForget")}`}
                                     </Text>
-                                  </Pressable>
+                                  </Pressable>}
                                 </View>
                               ))}
                             </View>
@@ -808,11 +781,6 @@ export default function CaregiverScreen() {
                             <View style={{ flex: 1 }}>
                               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                                 <Text style={styles.pillName}>{m.displayName}</Text>
-                                {m.summary.streak > 0 && (
-                                  <View style={styles.friendStreak}>
-                                    <Text style={styles.friendStreakText}>🔥 {m.summary.streak}</Text>
-                                  </View>
-                                )}
                               </View>
                               <View style={[styles.progressRow, { marginTop: 4 }]}>
                                 <View style={styles.progressBarBg}>
@@ -880,41 +848,6 @@ export default function CaregiverScreen() {
                 </View>
               );
             })}
-          </View>
-        )}
-
-        <View style={styles.addCard}>
-          <Text style={styles.addTitle}>{t("createGroup" as any)}</Text>
-          <Text style={styles.addDesc}>{t("noGroupsDesc" as any)}</Text>
-          <View style={styles.addRow}>
-            <TextInput
-              style={styles.addInput}
-              placeholder={t("groupNamePlaceholder" as any)}
-              placeholderTextColor={Colors.textTertiary}
-              value={newGroupName}
-              onChangeText={setNewGroupName}
-              onSubmitEditing={handleCreateGroup}
-              returnKeyType="done"
-            />
-            <Pressable
-              style={({ pressed }) => [styles.sendBtn, (!newGroupName.trim() || creatingGroup) && styles.sendBtnDisabled, pressed && { opacity: 0.85 }]}
-              onPress={handleCreateGroup}
-              disabled={!newGroupName.trim() || creatingGroup}
-            >
-              {creatingGroup
-                ? <ActivityIndicator size="small" color="#fff" />
-                : <Ionicons name="add" size={18} color="#fff" />}
-            </Pressable>
-          </View>
-        </View>
-
-        {connections.length === 0 && messages.length === 0 && groups.length === 0 && (
-          <View style={styles.emptyState}>
-            <View style={styles.emptyIconContainer}>
-              <Ionicons name="people-outline" size={56} color={Colors.textTertiary} />
-            </View>
-            <Text style={styles.emptyTitle}>{t("noConnectionsYet")}</Text>
-            <Text style={styles.emptySubtitle}>{t("addFriendDesc")}</Text>
           </View>
         )}
 

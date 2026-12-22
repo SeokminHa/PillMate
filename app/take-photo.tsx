@@ -1,6 +1,6 @@
 import { useState, useRef } from "react";
 import {
-  StyleSheet, Text, View, Pressable, Platform, Alert,
+  StyleSheet, Text, View, Pressable, Platform,
 } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import { CameraView, useCameraPermissions } from "expo-camera";
@@ -12,6 +12,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import React from "react";
 import Colors from "@/constants/colors";
 import { useMedications } from "@/contexts/MedicationContext";
+import { Alert } from "@/lib/alert";
 import { useLanguage } from "@/contexts/LanguageContext";
 
 function formatTime(time: string): string {

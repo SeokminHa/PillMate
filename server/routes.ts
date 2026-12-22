@@ -6,6 +6,12 @@ import bcrypt from "bcryptjs";
 import { pool } from "./db";
 import { storage } from "./storage";
 import { sendPushNotification } from "./push";
+import { rateLimit } from "express-rate-limit";
+import { randomBytes } from "node:crypto";
+import { addDays, dateInZone, isValidTimeZone } from "@shared/dates";
+import type { User } from "@shared/schema";
+import { getOrCreateSetting } from "./migrate";
+import { isTime, registerCareRoutes } from "./care";
 
 async function sendPushToUser(userId: string, title: string, body: string, data?: Record<string, any>): Promise<void> {
   try {
@@ -20,6 +26,38 @@ declare module "express-session" {
   }
 }
 
+const MIN_PASSWORD_LENGTH = 8;
+
+const limiter = (limit: number, skipSuccessfulRequests = false) => rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit,
+  skipSuccessfulRequests,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many attempts. Try again later." },
+});
+
+const publicUser = (user: User) => ({
+  id: user.id,
+  username: user.username,
+  displayName: user.displayName,
+  timezone: user.timezone,
+  managed: user.managed,
+});
+
+// A fresh session id on sign-in prevents session fixation.
+function startSession(req: Request, userId: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((err) => {
+      if (err) return reject(err);
+      req.session.userId = userId;
+      req.session.save((saveErr) => (saveErr ? reject(saveErr) : resolve()));
+    });
+  });
+}
+
+const isValidSchedule = (entries: unknown) =>
+  Array.isArray(entries) && entries.length > 0 && entries.length <= 24 && entries.every((e) => isTime(e?.time));
 
 function requireAuth(req: Request, res: Response, next: NextFunction) {
   if (!req.session.userId) {
@@ -29,6 +67,9 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
 }
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  app.set("trust proxy", 1);
+  const sessionSecret = process.env.SESSION_SECRET ||
+    await getOrCreateSetting("session_secret", () => randomBytes(32).toString("hex"));
   const PgSession = connectPgSimple(session);
   app.use(
     session({
@@ -37,38 +78,45 @@ export async function registerRoutes(app: Express): Promise<Server> {
         tableName: "session",
         createTableIfMissing: true,
       }),
-      secret: process.env.SESSION_SECRET || "pillmate-secret-key",
+      secret: sessionSecret,
       resave: false,
       saveUninitialized: false,
+      rolling: true,
       cookie: {
-        maxAge: 30 * 24 * 60 * 60 * 1000,
+        maxAge: 180 * 24 * 60 * 60 * 1000,
         httpOnly: true,
-        secure: false,
+        secure: "auto",
         sameSite: "lax",
       },
     })
   );
 
-  app.post("/api/auth/register", async (req: Request, res: Response) => {
+  app.post("/api/auth/register", limiter(10), async (req: Request, res: Response) => {
     try {
       const { username, password, displayName, timezone } = req.body;
       if (!username || !password || !displayName) {
         return res.status(400).json({ message: "Username, password, and display name are required" });
       }
+      if (String(password).length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ message: "Password too short" });
+      }
       const existing = await storage.getUserByUsername(username);
       if (existing) {
         return res.status(409).json({ message: "Username already taken" });
       }
-      const user = await storage.createUser({ username, password, displayName, timezone });
-      req.session.userId = user.id;
-      res.json({ id: user.id, username: user.username, displayName: user.displayName, timezone: user.timezone });
+      const user = await storage.createUser({
+        username, password, displayName,
+        timezone: isValidTimeZone(timezone) ? timezone : undefined,
+      });
+      await startSession(req, user.id);
+      res.json(publicUser(user));
     } catch (err: any) {
       console.error("Register error:", err.message);
       res.status(500).json({ message: "Registration failed" });
     }
   });
 
-  app.post("/api/auth/login", async (req: Request, res: Response) => {
+  app.post("/api/auth/login", limiter(10, true), async (req: Request, res: Response) => {
     try {
       const { username, password } = req.body;
       if (!username || !password) {
@@ -82,8 +130,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!valid) {
         return res.status(401).json({ message: "Invalid credentials" });
       }
-      req.session.userId = user.id;
-      res.json({ id: user.id, username: user.username, displayName: user.displayName, timezone: user.timezone });
+      await startSession(req, user.id);
+      res.json(publicUser(user));
     } catch (err: any) {
       console.error("Login error:", err.message);
       res.status(500).json({ message: "Login failed" });
@@ -105,7 +153,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!user) {
       return res.status(401).json({ message: "User not found" });
     }
-    res.json({ id: user.id, username: user.username, displayName: user.displayName, timezone: user.timezone });
+    res.json(publicUser(user));
   });
 
   app.put("/api/auth/profile", requireAuth, async (req: Request, res: Response) => {
@@ -113,7 +161,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const { displayName, timezone, username } = req.body;
       const updateData: Partial<{ displayName: string; timezone: string; username: string }> = {};
       if (displayName !== undefined) updateData.displayName = displayName;
-      if (timezone !== undefined) updateData.timezone = timezone;
+      if (timezone !== undefined) {
+        if (!isValidTimeZone(timezone)) return res.status(400).json({ message: "Invalid timezone" });
+        updateData.timezone = timezone;
+      }
       if (username !== undefined) {
         const normalized = String(username).trim();
         if (!normalized) return res.status(400).json({ message: "Username required" });
@@ -125,7 +176,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       const user = await storage.updateUser(req.session.userId!, updateData);
       if (!user) return res.status(404).json({ message: "User not found" });
-      res.json({ id: user.id, username: user.username, displayName: user.displayName, timezone: user.timezone });
+      res.json(publicUser(user));
     } catch (err: any) {
       res.status(500).json({ message: "Update failed" });
     }
@@ -159,6 +210,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/medications", requireAuth, async (req: Request, res: Response) => {
     try {
+      if (typeof req.body?.name !== "string" || !req.body.name.trim() || !isValidSchedule(req.body.timeEntries)) {
+        return res.status(400).json({ message: "Name and valid times are required" });
+      }
       const med = await storage.createMedication(req.session.userId!, req.body);
       res.json(med);
     } catch (err: any) {
@@ -182,6 +236,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const existing = await storage.getMedication(req.params.id);
       if (!existing) return res.status(404).json({ message: "Medication not found" });
       if (existing.userId !== req.session.userId) return res.status(403).json({ message: "Forbidden" });
+      if (req.body?.timeEntries !== undefined && !isValidSchedule(req.body.timeEntries)) {
+        return res.status(400).json({ message: "Valid times are required" });
+      }
       const med = await storage.updateMedication(req.params.id, req.body);
       res.json(med);
     } catch (err: any) {
@@ -209,12 +266,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/dose-logs", requireAuth, async (req: Request, res: Response) => {
     try {
-      const { medicationId } = req.body;
-      if (medicationId) {
-        const med = await storage.getMedication(medicationId);
-        if (!med || med.userId !== req.session.userId) {
-          return res.status(403).json({ message: "Forbidden" });
-        }
+      const { medicationId, scheduledTime, date } = req.body ?? {};
+      if (typeof medicationId !== "string" || !isTime(scheduledTime) || !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+        return res.status(400).json({ message: "Invalid dose" });
+      }
+      const med = await storage.getMedication(medicationId);
+      if (!med || med.userId !== req.session.userId) {
+        return res.status(403).json({ message: "Forbidden" });
+      }
+      const user = await storage.getUserById(med.userId);
+      const today = dateInZone(new Date(), user!.timezone);
+      if (date < addDays(today, -1) || date > addDays(today, 1)) {
+        return res.status(400).json({ message: "Date is too far from today" });
       }
       const log = await storage.createDoseLog({
         ...req.body,
@@ -383,7 +446,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      const date = (req.query.date as string) || new Date().toISOString().split("T")[0];
+      const date = req.query.date as string | undefined;
       const [summary, streak] = await Promise.all([
         storage.getUserSummary(targetUserId, date),
         storage.getUserStreak(targetUserId),
@@ -395,6 +458,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           timezone: summary.user.timezone,
         },
         streak,
+        date: summary.date,
         completed: summary.completed,
         pending: summary.pending,
         missed: summary.missed,
@@ -583,10 +647,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const group = await storage.getGroupById(req.params.groupId);
       if (!group) return res.status(404).json({ message: "Group not found" });
-      if (group.createdBy !== req.session.userId) return res.status(403).json({ message: "Only admin can remove members" });
       const member = await storage.getGroupMemberById(req.params.memberId);
-      if (!member) return res.status(404).json({ message: "Member not found" });
-      if (member.userId === req.session.userId) return res.status(400).json({ message: "Cannot remove yourself" });
+      if (!member || member.groupId !== group.id) return res.status(404).json({ message: "Member not found" });
+      const isAdmin = group.createdBy === req.session.userId;
+      const isSelf = member.userId === req.session.userId;
+      if (isAdmin && isSelf) return res.status(400).json({ message: "Cannot remove yourself" });
+      if (!isAdmin && !isSelf) return res.status(403).json({ message: "Only admin can remove members" });
       await storage.removeGroupMember(req.params.memberId);
       res.json({ message: "Member removed" });
     } catch {
@@ -601,12 +667,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!isMember) return res.status(403).json({ message: "Not a member of this group" });
 
       const group = await storage.getGroupById(req.params.id);
-      const date = new Date().toISOString().split("T")[0];
       const accepted = members.filter(m => m.status === "accepted");
 
       const memberData = await Promise.all(accepted.map(async (m) => {
         const [summary, streak] = await Promise.all([
-          storage.getUserSummary(m.userId, date),
+          storage.getUserSummary(m.userId),
           storage.getUserStreak(m.userId),
         ]);
         return {
@@ -636,13 +701,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!isMember) return res.status(403).json({ message: "Not a member of this group" });
 
       const group = await storage.getGroupById(req.params.id);
-      const date = new Date().toISOString().split("T")[0];
       const me = await storage.getUserById(req.session.userId!);
       const { message } = req.body;
       let sent = 0;
 
       for (const m of members.filter(m => m.status === "accepted" && m.userId !== req.session.userId)) {
-        const summary = await storage.getUserSummary(m.userId, date);
+        const summary = await storage.getUserSummary(m.userId);
         if (summary.completed < summary.total) {
           const nudgeMsg = message || "Time for your meds! 💊";
           await storage.createNudge(req.session.userId!, m.userId, "reminder", null, nudgeMsg);
@@ -655,6 +719,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(500).json({ message: "Failed to send group nudge" });
     }
   });
+
+  registerCareRoutes(app, requireAuth, limiter(20, true), startSession);
 
   const httpServer = createServer(app);
   return httpServer;

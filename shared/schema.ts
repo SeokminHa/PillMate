@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, integer, timestamp, boolean } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, integer, timestamp, boolean, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -12,6 +12,7 @@ export const users = pgTable("users", {
   displayName: text("display_name").notNull(),
   timezone: text("timezone").notNull().default("Asia/Seoul"),
   pushToken: text("push_token"),
+  managed: boolean("managed").notNull().default(false),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -28,6 +29,7 @@ export const medications = pgTable("medications", {
   color: text("color").notNull().default("#3B82F6"),
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: timestamp("created_at").defaultNow().notNull(),
+  archivedAt: timestamp("archived_at"),
 });
 
 export const medicationTimes = pgTable("medication_times", {
@@ -106,6 +108,48 @@ export const groupMembers = pgTable("group_members", {
   status: text("status").notNull().default("pending"),
   invitedBy: varchar("invited_by").notNull().references(() => users.id, { onDelete: "cascade" }),
   createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const careLinks = pgTable("care_links", {
+  id: varchar("id")
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  caregiverId: varchar("caregiver_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  patientId: varchar("patient_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [uniqueIndex("care_links_pair_idx").on(t.caregiverId, t.patientId)]);
+
+export const pairingCodes = pgTable("pairing_codes", {
+  code: varchar("code").primaryKey(),
+  patientId: varchar("patient_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  kind: text("kind").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  usedAt: timestamp("used_at", { withTimezone: true }),
+});
+
+export const pushSubscriptions = pgTable("push_subscriptions", {
+  endpoint: text("endpoint").primaryKey(),
+  userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  p256dh: text("p256dh").notNull(),
+  auth: text("auth").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const reminderEvents = pgTable("reminder_events", {
+  id: varchar("id")
+    .primaryKey()
+    .default(sql`gen_random_uuid()`),
+  medicationId: varchar("medication_id").notNull().references(() => medications.id, { onDelete: "cascade" }),
+  date: text("date").notNull(),
+  scheduledTime: text("scheduled_time").notNull(),
+  stage: integer("stage").notNull(),
+  recipientId: varchar("recipient_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (t) => [uniqueIndex("reminder_events_once_idx").on(t.medicationId, t.date, t.scheduledTime, t.stage, t.recipientId)]);
+
+export const appSettings = pgTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
 });
 
 export const insertUserSchema = createInsertSchema(users).pick({

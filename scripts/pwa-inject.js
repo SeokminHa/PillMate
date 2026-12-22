@@ -18,6 +18,15 @@ const pwaTags = `
     <meta name="apple-mobile-web-app-title" content="PillMate">
     <link rel="apple-touch-icon" href="/assets/images/icon.png">
     <script>
+      // KakaoTalk's in-app browser has no push or install, so reopen in the real browser.
+      if (/KAKAOTALK/i.test(navigator.userAgent)) {
+        location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href);
+      }
+      window.addEventListener('beforeinstallprompt', (event) => {
+        event.preventDefault();
+        window.__installPrompt = event;
+        window.dispatchEvent(new Event('pillmate-install'));
+      });
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
           navigator.serviceWorker.register('/sw.js');

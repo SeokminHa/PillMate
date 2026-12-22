@@ -3,6 +3,9 @@ import type { Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import * as fs from "fs";
 import * as path from "path";
+import { migrate } from "./migrate";
+import { initWebPush } from "./webpush";
+import { startReminders } from "./reminders";
 
 const app = express();
 const log = console.log;
@@ -61,36 +64,19 @@ function setupBodyParsing(app: express.Application) {
     }),
   );
 
-  app.use(express.urlencoded({ extended: false }));
+  // No form parser: JSON-only bodies stop other sites from posting forms with the user's cookie.
 }
 
 function setupRequestLogging(app: express.Application) {
   app.use((req, res, next) => {
     const start = Date.now();
     const path = req.path;
-    let capturedJsonResponse: Record<string, unknown> | undefined = undefined;
-
-    const originalResJson = res.json;
-    res.json = function (bodyJson, ...args) {
-      capturedJsonResponse = bodyJson;
-      return originalResJson.apply(res, [bodyJson, ...args]);
-    };
-
     res.on("finish", () => {
       if (!path.startsWith("/api")) return;
 
       const duration = Date.now() - start;
 
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
-      if (logLine.length > 80) {
-        logLine = logLine.slice(0, 79) + "…";
-      }
-
-      log(logLine);
+      log(`${req.method} ${path} ${res.statusCode} in ${duration}ms`);
     });
 
     next();
@@ -183,6 +169,7 @@ function configureExpoAndLanding(app: express.Application) {
   });
   app.get("/sw.js", (_req, res) => {
     res.setHeader("Service-Worker-Allowed", "/");
+    res.setHeader("Cache-Control", "no-cache");
     res.sendFile(path.resolve(process.cwd(), "public", "sw.js"));
   });
 
@@ -252,11 +239,13 @@ function setupErrorHandler(app: express.Application) {
 
   configureExpoAndLanding(app);
 
+  await migrate();
+  await initWebPush();
   const server = await registerRoutes(app);
 
   const webBuildIndex = path.resolve(process.cwd(), "dist", "index.html");
   if (fs.existsSync(webBuildIndex)) {
-    app.get("*", (req, res, next) => {
+    app.get("/{*path}", (req, res, next) => {
       if (req.path.startsWith("/api")) return next();
       res.sendFile(webBuildIndex);
     });
@@ -273,6 +262,7 @@ function setupErrorHandler(app: express.Application) {
     },
     () => {
       log(`express server serving on port ${port}`);
+      startReminders();
     },
   );
 })();

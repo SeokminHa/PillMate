@@ -1,22 +1,54 @@
 import { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform, Alert, ActivityIndicator } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Platform, ActivityIndicator, ScrollView } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '@/contexts/AuthContext';
 import { useLanguage } from '@/contexts/LanguageContext';
+import { Alert } from '@/lib/alert';
 import Colors from '@/constants/colors';
 import { Ionicons } from '@expo/vector-icons';
 
-export default function AuthScreen() {
-  const { login, register } = useAuth();
+// Invite links look like https://host/?code=12345678
+export function invitedCode(): string {
+  if (Platform.OS !== 'web') return '';
+  return new URLSearchParams(window.location.search).get('code') ?? '';
+}
+
+interface AuthScreenProps {
+  startPairing?: boolean;
+  reconnect?: boolean;
+  onPairingClosed?: () => void;
+}
+
+export default function AuthScreen({ startPairing = false, reconnect = false, onPairingClosed }: AuthScreenProps) {
+  const { login, register, pair } = useAuth();
   const { t, language, setLanguage } = useLanguage();
   const insets = useSafeAreaInsets();
   const webTopInset = Platform.OS === "web" ? 67 : 0;
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'pair'>(startPairing ? 'pair' : 'login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [code, setCode] = useState(invitedCode);
   const [loading, setLoading] = useState(false);
+
+  const handlePair = async () => {
+    setLoading(true);
+    try {
+      await pair(code);
+      if (Platform.OS === 'web') window.history.replaceState(null, '', '/');
+      onPairingClosed?.();
+    } catch (err: any) {
+      const status = String(err?.message ?? '').slice(0, 3);
+      Alert.alert(
+        status === '404'
+          ? (language === 'ko' ? '코드가 맞지 않거나 만료됐어요. 가족에게 새 코드를 받아 주세요.' : 'That code is wrong or has expired. Ask your family for a new one.')
+          : status === '429' ? t('tooManyAttempts') : t('saveFailed'),
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSubmit = async () => {
     if (!username.trim() || !password.trim()) {
@@ -28,6 +60,11 @@ export default function AuthScreen() {
       return;
     }
 
+    if (mode === 'register' && password.trim().length < 8) {
+      Alert.alert(t('error'), t('passwordTooShort'));
+      return;
+    }
+
     setLoading(true);
     try {
       if (mode === 'login') {
@@ -36,11 +73,54 @@ export default function AuthScreen() {
         await register(username.trim(), password.trim(), displayName.trim());
       }
     } catch (err: any) {
-      Alert.alert(t('error'), mode === 'login' ? t('loginFailed') : t('registerFailed'));
+      const status = String(err?.message ?? '').slice(0, 3);
+      Alert.alert(t('error'), status === '429' ? t('tooManyAttempts')
+        : status === '409' ? t('usernameTaken')
+        : mode === 'login' ? t('loginFailed') : t('registerFailed'));
     } finally {
       setLoading(false);
     }
   };
+
+  if (mode === 'pair') {
+    return (
+      <ScrollView style={{ backgroundColor: Colors.background }} contentContainerStyle={[styles.pairScreen, { paddingTop: insets.top + 48 }]}>
+        <Text style={styles.pairTitle}>{language === 'ko' ? '연결 코드를 넣어 주세요' : 'Enter the connection code'}</Text>
+        {reconnect && (
+          <Text style={[styles.pairText, { color: '#92400E' }]}>
+            {language === 'ko' ? '연결이 끊어졌어요. 가족에게 새 코드를 받아 주세요.' : 'This phone was disconnected. Ask your family for a new code.'}
+          </Text>
+        )}
+        <Text style={styles.pairText}>
+          {language === 'ko' ? '가족이 알려준 숫자 8자리예요. 가입은 필요 없어요.' : 'The 8 digits your family gave you. No sign-up needed.'}
+        </Text>
+        <TextInput
+          style={styles.pairInput}
+          value={code}
+          onChangeText={setCode}
+          keyboardType="number-pad"
+          maxLength={9}
+          testID="pair-code"
+        />
+        <Text style={styles.pairText}>
+          {language === 'ko'
+            ? '연결하면 코드를 준 가족이 약 이름, 시간, 먹었는지를 볼 수 있어요. 언제든 그만둘 수 있어요.'
+            : 'Your family will see your medicine names, times and whether you took them. You can stop at any time.'}
+        </Text>
+        <TouchableOpacity
+          style={[styles.pairButton, (loading || code.replace(/\D/g, '').length !== 8) && styles.buttonDisabled]}
+          onPress={handlePair}
+          disabled={loading || code.replace(/\D/g, '').length !== 8}
+          testID="pair-submit"
+        >
+          <Text style={styles.pairButtonText}>{language === 'ko' ? '동의하고 연결' : 'Agree and connect'}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.switchMode} onPress={() => { setMode('login'); onPairingClosed?.(); }}>
+          <Text style={styles.switchLink}>{language === 'ko' ? '돌아가기' : 'Back'}</Text>
+        </TouchableOpacity>
+      </ScrollView>
+    );
+  }
 
   return (
     <View style={[styles.container, { paddingTop: insets.top + webTopInset + 40 }]}>
@@ -121,11 +201,9 @@ export default function AuthScreen() {
           </Text>
         </TouchableOpacity>
 
-        <View style={styles.demoInfo}>
-          <Text style={styles.demoText}>
-            {language === 'ko' ? '데모 계정: demo / 1234' : 'Demo: demo / 1234'}
-          </Text>
-        </View>
+        <TouchableOpacity style={styles.parentButton} onPress={() => setMode('pair')} testID="pair-start">
+          <Text style={styles.parentButtonText}>{language === 'ko' ? '부모님 휴대폰 연결' : "Connect parent's phone"}</Text>
+        </TouchableOpacity>
       </View>
 
       <TouchableOpacity
@@ -140,6 +218,14 @@ export default function AuthScreen() {
 }
 
 const styles = StyleSheet.create({
+  pairScreen: { padding: 24, gap: 20, width: '100%', maxWidth: 560, alignSelf: 'center' },
+  pairTitle: { fontFamily: 'Inter_700Bold', fontSize: 28, color: Colors.text },
+  pairText: { fontFamily: 'Inter_400Regular', fontSize: 19, lineHeight: 28, color: Colors.textSecondary },
+  pairInput: { width: '100%', borderWidth: 2, borderColor: Colors.primaryDark, borderRadius: 16, padding: 16, fontSize: 32, textAlign: 'center', backgroundColor: '#fff', color: Colors.text },
+  pairButton: { backgroundColor: Colors.primaryDark, borderRadius: 18, paddingVertical: 22, alignItems: 'center' },
+  pairButtonText: { fontFamily: 'Inter_700Bold', fontSize: 24, color: '#fff' },
+  parentButton: { marginTop: 24, borderWidth: 1, borderColor: Colors.primaryDark, borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
+  parentButtonText: { fontFamily: 'Inter_600SemiBold', fontSize: 16, color: Colors.primaryDark },
   container: {
     flex: 1,
     backgroundColor: '#f8f9fa',

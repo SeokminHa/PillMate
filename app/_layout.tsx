@@ -1,7 +1,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Stack } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { useFonts, Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold } from "@expo-google-fonts/inter";
@@ -12,12 +12,14 @@ import { MedicationProvider } from "@/contexts/MedicationContext";
 import { LanguageProvider } from "@/contexts/LanguageContext";
 import { requestNotificationPermissions } from "@/lib/notifications";
 import { ActivityIndicator, View } from "react-native";
-import AuthScreen from "./auth";
+import ParentHome from "@/components/ParentHome";
+import AuthScreen, { invitedCode } from "./auth";
 
 SplashScreen.preventAutoHideAsync();
 
 function AppContent() {
-  const { user, isLoading } = useAuth();
+  const { user, isLoading, needsPairing } = useAuth();
+  const [pairing, setPairing] = useState(() => invitedCode() !== "");
 
   if (isLoading) {
     return (
@@ -27,8 +29,13 @@ function AppContent() {
     );
   }
 
-  if (!user) {
-    return <AuthScreen />;
+  // A phone already used by a parent can still accept a new invite.
+  if (!user || (user.managed && pairing)) {
+    return <AuthScreen startPairing={pairing || needsPairing} reconnect={needsPairing} onPairingClosed={() => setPairing(false)} />;
+  }
+
+  if (user.managed) {
+    return <ParentHome onNewCode={() => setPairing(true)} />;
   }
 
   return (

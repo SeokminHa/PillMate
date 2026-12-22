@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View, FlatList, Pressable, Platform, Alert, SectionList } from "react-native";
+import { StyleSheet, Text, View, FlatList, Pressable, Platform, SectionList } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -8,10 +8,10 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from "react"
 import Colors from "@/constants/colors";
 import { useMedications, ScheduleItem, TimeBlock, getDoseStatus, DoseStatus } from "@/contexts/MedicationContext";
 import { useLanguage } from "@/contexts/LanguageContext";
-import { useAuth } from "@/contexts/AuthContext";
 import { translateScheduleLabel } from "@/lib/schedule-label";
-import { getApiUrl } from "@/lib/query-client";
-import { fetch as expoFetch } from "expo/fetch";
+import { Alert } from "@/lib/alert";
+import { deviceDate } from "@/shared/dates";
+import PushBanner from "@/components/PushBanner";
 
 const BLOCK_ICONS: Record<TimeBlock, keyof typeof Ionicons.glyphMap> = {
   morning: "sunny",
@@ -198,7 +198,7 @@ function TimeBlockSection({ block, items, onQuickLog, onUndoTaken, onBulkLog, in
   const completedCount = items.filter(i => i.taken).length;
   const allDone = completedCount === items.length;
   const pendingItems = items.filter(i => !i.taken);
-  const today = new Date().toISOString().split('T')[0];
+  const today = deviceDate();
 
   return (
     <Animated.View
@@ -260,38 +260,24 @@ export default function TodayScreen() {
   const insets = useSafeAreaInsets();
   const { medications, doseLogs, getTodaySchedule, getTodayScheduleByBlock, quickLogDose, undoDose, isDuplicateDose } = useMedications();
   const { t, language } = useLanguage();
-  const { user } = useAuth();
   const [undoState, setUndoState] = useState<UndoState | null>(null);
-  const [streak, setStreak] = useState(0);
+  const saving = useRef(false);
 
-  const fetchStreak = useCallback(async () => {
-    if (!user) return;
+  const saveDoses = useCallback(async (items: ScheduleItem[]) => {
+    if (saving.current) return null;
+    saving.current = true;
     try {
-      const baseUrl = getApiUrl();
-      const res = await expoFetch(new URL(`/api/summary/${user.id}`, baseUrl).toString(), { credentials: 'include' });
-      if (res.ok) {
-        const data = await res.json();
-        setStreak(data.streak || 0);
-      }
-    } catch {}
-  }, [user]);
-
-  useEffect(() => { fetchStreak(); }, [fetchStreak]);
-
-  const MILESTONES = [100, 60, 30, 14, 7] as const;
-  const milestoneKeys: Record<number, string> = {
-    7: 'streakMilestone7', 14: 'streakMilestone14', 30: 'streakMilestone30',
-    60: 'streakMilestone60', 100: 'streakMilestone100',
-  };
-
-  const checkMilestone = useCallback((newStreak: number) => {
-    for (const m of MILESTONES) {
-      if (newStreak === m) {
-        Alert.alert(t('streakMilestoneTitle' as any), t(milestoneKeys[m] as any));
-        break;
-      }
+      const logs = [];
+      for (const item of items) logs.push(await quickLogDose(item.medication.id, item.scheduledTime));
+      if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      return logs;
+    } catch {
+      Alert.alert(t('saveFailed'));
+      return null;
+    } finally {
+      saving.current = false;
     }
-  }, [t]);
+  }, [quickLogDose, t]);
 
   const schedule = getTodaySchedule();
   const blockSchedule = getTodayScheduleByBlock();
@@ -345,31 +331,18 @@ export default function TodayScreen() {
   }, [isDuplicateDose, quickLogDose, undoDose, t]);
 
   const doQuickLog = useCallback(async (item: ScheduleItem) => {
-    if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-
     if (undoState) {
       clearTimeout(undoState.timer);
       setUndoState(null);
     }
 
-    const log = await quickLogDose(item.medication.id, item.scheduledTime);
+    const logs = await saveDoses([item]);
+    if (!logs) return;
+    const [log] = logs;
     const timer = setTimeout(() => setUndoState(null), 5000);
     setUndoState({ logId: log.id, medName: item.medication.name, timer });
 
-    setTimeout(async () => {
-      if (!user) return;
-      try {
-        const baseUrl = getApiUrl();
-        const res = await expoFetch(new URL(`/api/summary/${user.id}`, baseUrl).toString(), { credentials: 'include' });
-        if (res.ok) {
-          const data = await res.json();
-          const newStreak = data.streak || 0;
-          setStreak(newStreak);
-          checkMilestone(newStreak);
-        }
-      } catch {}
-    }, 500);
-  }, [quickLogDose, undoState, fetchStreak, checkMilestone]);
+  }, [saveDoses, undoState]);
 
   const handleUndoTaken = useCallback(async (item: ScheduleItem) => {
     Alert.alert(
@@ -380,12 +353,17 @@ export default function TodayScreen() {
         {
           text: t('confirm'),
           onPress: async () => {
-            const today = new Date().toISOString().split('T')[0];
+            const today = deviceDate();
             const log = doseLogs.find(
               l => l.date === today && l.medicationId === item.medication.id && l.scheduledTime === item.scheduledTime
             );
             if (log) {
-              await undoDose(log.id);
+              try {
+                await undoDose(log.id);
+              } catch {
+                Alert.alert(t('saveFailed'));
+                return;
+              }
               if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
             }
           },
@@ -397,7 +375,12 @@ export default function TodayScreen() {
   const handleUndo = useCallback(async () => {
     if (!undoState) return;
     clearTimeout(undoState.timer);
-    await undoDose(undoState.logId);
+    try {
+      await undoDose(undoState.logId);
+    } catch {
+      Alert.alert(t('saveFailed'));
+      return;
+    }
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setUndoState(null);
   }, [undoState, undoDose]);
@@ -411,15 +394,12 @@ export default function TodayScreen() {
         {
           text: t('confirm'),
           onPress: async () => {
-            if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-            for (const item of pendingItems) {
-              await quickLogDose(item.medication.id, item.scheduledTime);
-            }
+            await saveDoses(pendingItems);
           },
         },
       ]
     );
-  }, [quickLogDose, t]);
+  }, [saveDoses, t]);
 
   const blockOrder: TimeBlock[] = ['morning', 'afternoon', 'evening', 'bedtime'];
   const activeBlocks = blockOrder.filter(b => blockSchedule[b].length > 0);
@@ -430,12 +410,6 @@ export default function TodayScreen() {
         <View style={{ flex: 1 }}>
           <Text style={styles.greeting}>{greeting}</Text>
         </View>
-        {streak > 0 && (
-          <View style={styles.streakBadge}>
-            <Text style={styles.streakIcon}>🔥</Text>
-            <Text style={styles.streakText}>{streak}{t('streakDays' as any)}</Text>
-          </View>
-        )}
         <Pressable
           onPress={() => {
             if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -446,6 +420,10 @@ export default function TodayScreen() {
           <Ionicons name="add" size={24} color="#FFF" />
         </Pressable>
       </View>
+
+      {medications.length > 0 && (
+        <View style={{ paddingHorizontal: 20, paddingBottom: 8 }}><PushBanner /></View>
+      )}
 
       {medications.length > 0 ? (
         <>
@@ -539,6 +517,11 @@ export default function TodayScreen() {
             <Ionicons name="add" size={20} color="#FFF" />
             <Text style={styles.addFirstText}>{t('addMedication')}</Text>
           </Pressable>
+          <Pressable onPress={() => router.push("/caregiver")} style={{ paddingVertical: 16 }} testID="go-care">
+            <Text style={[styles.emptySubtitle, { color: Colors.primaryDark, fontFamily: "Inter_600SemiBold" }]}>
+              {language === "ko" ? "부모님 약 챙기기" : "Look after a parent"}
+            </Text>
+          </Pressable>
         </View>
       )}
     </View>
@@ -562,24 +545,6 @@ const styles = StyleSheet.create({
     fontFamily: "Inter_700Bold",
     fontSize: 22,
     color: Colors.text,
-  },
-  streakBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "#FEF3C7",
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    marginRight: 8,
-    gap: 4,
-  },
-  streakIcon: {
-    fontSize: 14,
-  },
-  streakText: {
-    fontFamily: "Inter_700Bold",
-    fontSize: 13,
-    color: "#D97706",
   },
   addButton: {
     width: 40,

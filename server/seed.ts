@@ -1,5 +1,6 @@
 import { db, pool } from "./db";
 import { users, medications, medicationTimes, doseLogs, connections } from "@shared/schema";
+import { dateInZone } from "@shared/dates";
 import bcrypt from "bcryptjs";
 import { eq } from "drizzle-orm";
 
@@ -36,7 +37,7 @@ async function seed() {
     timezone: "Asia/Seoul",
   }).returning();
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = dateInZone(new Date(), "Asia/Seoul");
 
   const [med1] = await db.insert(medications).values({
     userId: mom.id, name: "혈압약", dosageAmount: "1", dosageUnit: "tablet",

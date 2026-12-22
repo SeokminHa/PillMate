@@ -10,10 +10,7 @@ import React from "react";
 import Colors from "@/constants/colors";
 import { useMedications, Medication } from "@/contexts/MedicationContext";
 import { useLanguage } from "@/contexts/LanguageContext";
-
-function getDateString(date: Date): string {
-  return date.toISOString().split('T')[0];
-}
+import { deviceDate as getDateString } from "@/shared/dates";
 
 type DayStatus = 'all' | 'partial' | 'none' | 'future' | 'empty';
 

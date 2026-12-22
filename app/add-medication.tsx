@@ -10,6 +10,7 @@ import React from "react";
 import Colors from "@/constants/colors";
 import { useMedications, MEDICATION_COLORS, TimeEntry, DosageUnit, MealTiming } from "@/contexts/MedicationContext";
 import { useLanguage } from "@/contexts/LanguageContext";
+import { Alert } from "@/lib/alert";
 import { translateScheduleLabel } from "@/lib/schedule-label";
 
 function formatTimeDisplay(time: string): string {
@@ -113,6 +114,8 @@ export default function AddMedicationScreen() {
     setTimeEntries(prev => prev.filter((_, i) => i !== index));
   };
 
+  const saving = useRef(false);
+
   const handleSave = async () => {
     if (!name.trim()) {
       if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
@@ -131,8 +134,8 @@ export default function AddMedicationScreen() {
       return;
     }
 
+    if (saving.current) return;
     setValidationError(null);
-    if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
     const sortedEntries = [...timeEntries].sort((a, b) => a.time.localeCompare(b.time));
 
@@ -148,12 +151,21 @@ export default function AddMedicationScreen() {
       color: selectedColor,
     };
 
-    if (isEditing && editingMed) {
-      await updateMedication(editingMed.id, medData);
-    } else {
-      await addMedication(medData);
+    saving.current = true;
+    try {
+      if (isEditing && editingMed) {
+        await updateMedication(editingMed.id, medData);
+      } else {
+        await addMedication(medData);
+      }
+    } catch {
+      Alert.alert(t('saveFailed'));
+      return;
+    } finally {
+      saving.current = false;
     }
 
+    if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     router.back();
   };
 

@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View, Pressable, Alert, Platform, PanResponder } from "react-native";
+import { StyleSheet, Text, View, Pressable, Platform, PanResponder } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -8,6 +8,7 @@ import React, { useState, useRef, useCallback, useMemo } from "react";
 import Colors from "@/constants/colors";
 import { useMedications, Medication } from "@/contexts/MedicationContext";
 import { useLanguage } from "@/contexts/LanguageContext";
+import { Alert } from "@/lib/alert";
 import { translateScheduleLabel } from "@/lib/schedule-label";
 
 const CARD_HEIGHT = 90;
@@ -39,7 +40,7 @@ function StaticMedicationCard({ item, index }: {
         {
           text: t('delete'),
           style: "destructive",
-          onPress: () => deleteMedication(item.id),
+          onPress: () => { deleteMedication(item.id).catch(() => Alert.alert(t('saveFailed'))); },
         },
       ]
     );

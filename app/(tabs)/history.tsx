@@ -10,9 +10,8 @@ import { useLanguage } from "@/contexts/LanguageContext";
 
 export default function HistoryScreen() {
   const insets = useSafeAreaInsets();
-  const { medications, getCompletionRate, getStreak, doseLogs, getWeeklyData } = useMedications();
+  const { medications, getCompletionRate, doseLogs, getWeeklyData } = useMedications();
   const { t, language, setLanguage } = useLanguage();
-  const streak = getStreak();
   const weekRate = getCompletionRate(7);
   const monthRate = getCompletionRate(30);
   const weeklyData = getWeeklyData();
@@ -67,13 +66,6 @@ export default function HistoryScreen() {
         ) : (
           <>
             <View style={styles.statsRow}>
-              <View style={styles.statCard}>
-                <View style={[styles.statIconContainer, { backgroundColor: Colors.accent + "15" }]}>
-                  <Ionicons name="flame" size={20} color={Colors.accent} />
-                </View>
-                <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit>{streak}</Text>
-                <Text style={styles.statLabel} numberOfLines={1}>{t('dayStreak')}</Text>
-              </View>
               <View style={styles.statCard}>
                 <View style={[styles.statIconContainer, { backgroundColor: Colors.primary + "15" }]}>
                   <Ionicons name="trending-up" size={20} color={Colors.primary} />

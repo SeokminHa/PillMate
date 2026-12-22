@@ -1,6 +1,8 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, ReactNode } from 'react';
 import { apiRequest, getApiUrl } from '@/lib/query-client';
+import { AppState } from 'react-native';
 import { fetch } from 'expo/fetch';
+import { deviceDate as getDateString } from '@/shared/dates';
 import { useAuth } from './AuthContext';
 import { scheduleMedicationNotifications, cancelMedicationNotifications } from '@/lib/notifications';
 
@@ -96,10 +98,6 @@ const MEDICATION_COLORS = [
   '#F59E0B', '#EF4444', '#10B981', '#6366F1',
 ];
 
-function getDateString(date: Date = new Date()): string {
-  return date.toISOString().split('T')[0];
-}
-
 function mapServerMedication(med: any): Medication {
   const timeEntries: TimeEntry[] = (med.timeEntries || []).map((t: any) => ({
     time: t.time,
@@ -169,6 +167,9 @@ export function MedicationProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     loadData();
+    // Picks up doses recorded from a notification and the change of day.
+    const sub = AppState.addEventListener('change', s => { if (s === 'active') loadData(); });
+    return () => sub.remove();
   }, [loadData]);
 
   const addMedication = useCallback(async (med: Omit<Medication, 'id' | 'createdAt'>) => {
@@ -211,8 +212,9 @@ export function MedicationProvider({ children }: { children: ReactNode }) {
     }
     await apiRequest('PUT', `/api/medications/${id}`, payload);
     setMedications(prev => prev.map(m => m.id === id ? { ...m, ...updates } : m));
-    const updatedMed = medications.find(m => m.id === id);
-    if (updatedMed) {
+    const previous = medications.find(m => m.id === id);
+    if (previous) {
+      const updatedMed = { ...previous, ...updates };
       scheduleMedicationNotifications(
         updatedMed.id, updatedMed.name, updatedMed.scheduleTimes,
         `${updatedMed.name} 복용할 시간이에요!`,
@@ -221,10 +223,9 @@ export function MedicationProvider({ children }: { children: ReactNode }) {
   }, [medications]);
 
   const deleteMedication = useCallback(async (id: string) => {
-    cancelMedicationNotifications(id).catch(() => {});
     await apiRequest('DELETE', `/api/medications/${id}`);
+    cancelMedicationNotifications(id).catch(() => {});
     setMedications(prev => prev.filter(m => m.id !== id));
-    setDoseLogs(prev => prev.filter(l => l.medicationId !== id));
   }, []);
 
   const logDose = useCallback(async (medicationId: string, scheduledTime: string, photoUri: string) => {
@@ -235,7 +236,7 @@ export function MedicationProvider({ children }: { children: ReactNode }) {
       photoUri: photoUri || null,
     });
     const newLog = mapServerDoseLog(await res.json());
-    setDoseLogs(prev => [...prev, newLog]);
+    setDoseLogs(prev => [...prev.filter(l => l.id !== newLog.id), newLog]);
   }, []);
 
   const undoDose = useCallback(async (logId: string) => {
@@ -250,7 +251,7 @@ export function MedicationProvider({ children }: { children: ReactNode }) {
       date: getDateString(),
     });
     const newLog = mapServerDoseLog(await res.json());
-    setDoseLogs(prev => [...prev, newLog]);
+    setDoseLogs(prev => [...prev.filter(l => l.id !== newLog.id), newLog]);
     return newLog;
   }, []);
 

@@ -1,4 +1,4 @@
-import { eq, and, or, desc, sql } from "drizzle-orm";
+import { eq, and, or, desc, isNull, sql } from "drizzle-orm";
 import { db } from "./db";
 import {
   users, medications, medicationTimes, doseLogs,
@@ -8,9 +8,10 @@ import {
   type Group, type GroupMember,
 } from "@shared/schema";
 import bcrypt from "bcryptjs";
+import { addDays, dateInZone, wasExpected, zonedTimeToMs } from "@shared/dates";
 
 export interface IStorage {
-  createUser(data: { username: string; password: string; displayName: string; timezone?: string }): Promise<User>;
+  createUser(data: { username: string; password: string; displayName: string; timezone?: string; managed?: boolean }): Promise<User>;
   getUserById(id: string): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
   updateUser(id: string, data: Partial<Pick<User, 'displayName' | 'timezone' | 'username'>>): Promise<User | undefined>;
@@ -70,8 +71,9 @@ export interface IStorage {
   getGroupMembers(groupId: string): Promise<(GroupMember & { user: User })[]>;
   getPendingGroupInvites(userId: string): Promise<(GroupMember & { group: Group; inviter: User })[]>;
 
-  getUserSummary(userId: string, date: string): Promise<{
+  getUserSummary(userId: string, date?: string): Promise<{
     user: User;
+    date: string;
     completed: number;
     pending: number;
     missed: number;
@@ -88,6 +90,8 @@ export interface SummaryItem {
   scheduledTime: string;
   block: string;
   taken: boolean;
+  logId: string | null;
+  takenAt: Date | null;
   status: "taken" | "pending" | "missed";
 }
 
@@ -109,13 +113,14 @@ function generateInviteCode(): string {
 }
 
 export class DatabaseStorage implements IStorage {
-  async createUser(data: { username: string; password: string; displayName: string; timezone?: string }): Promise<User> {
+  async createUser(data: { username: string; password: string; displayName: string; timezone?: string; managed?: boolean }): Promise<User> {
     const hashedPassword = await bcrypt.hash(data.password, 10);
     const [user] = await db.insert(users).values({
       username: data.username,
       password: hashedPassword,
       displayName: data.displayName,
       timezone: data.timezone || "Asia/Seoul",
+      managed: data.managed ?? false,
     }).returning();
     return user;
   }
@@ -137,7 +142,7 @@ export class DatabaseStorage implements IStorage {
 
   async getMedications(userId: string): Promise<(Medication & { timeEntries: MedicationTime[] })[]> {
     const meds = await db.select().from(medications)
-      .where(eq(medications.userId, userId))
+      .where(and(eq(medications.userId, userId), isNull(medications.archivedAt)))
       .orderBy(medications.sortOrder);
 
     const result = [];
@@ -224,7 +229,7 @@ export class DatabaseStorage implements IStorage {
   }
 
   async deleteMedication(id: string): Promise<void> {
-    await db.delete(medications).where(eq(medications.id, id));
+    await db.update(medications).set({ archivedAt: new Date() }).where(eq(medications.id, id));
   }
 
   async reorderMedications(userId: string, orderedIds: string[]): Promise<void> {
@@ -247,14 +252,24 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createDoseLog(data: { userId: string; medicationId: string; scheduledTime: string; date: string; photoUri?: string }): Promise<DoseLog> {
-    const [log] = await db.insert(doseLogs).values({
-      userId: data.userId,
-      medicationId: data.medicationId,
-      scheduledTime: data.scheduledTime,
-      date: data.date,
-      photoUri: data.photoUri || null,
-    }).returning();
-    return log;
+    return db.transaction(async (tx) => {
+      const key = `${data.medicationId}|${data.date}|${data.scheduledTime}`;
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key}))`);
+      const [existing] = await tx.select().from(doseLogs).where(and(
+        eq(doseLogs.medicationId, data.medicationId),
+        eq(doseLogs.date, data.date),
+        eq(doseLogs.scheduledTime, data.scheduledTime),
+      ));
+      if (existing) return existing;
+      const [log] = await tx.insert(doseLogs).values({
+        userId: data.userId,
+        medicationId: data.medicationId,
+        scheduledTime: data.scheduledTime,
+        date: data.date,
+        photoUri: data.photoUri || null,
+      }).returning();
+      return log;
+    });
   }
 
   async getDoseLogById(id: string): Promise<DoseLog | undefined> {
@@ -371,8 +386,9 @@ export class DatabaseStorage implements IStorage {
     await db.update(nudges).set({ readAt: new Date() }).where(eq(nudges.id, id));
   }
 
-  async getUserSummary(userId: string, date: string): Promise<{
+  async getUserSummary(userId: string, date?: string): Promise<{
     user: User;
+    date: string;
     completed: number;
     pending: number;
     missed: number;
@@ -384,7 +400,8 @@ export class DatabaseStorage implements IStorage {
     if (!user) throw new Error("User not found");
 
     const meds = await this.getMedications(userId);
-    const logs = await this.getDoseLogs(userId, date);
+    const day = date ?? dateInZone(new Date(), user.timezone);
+    const logs = await this.getDoseLogs(userId, day);
 
     let completed = 0;
     let missed = 0;
@@ -392,26 +409,25 @@ export class DatabaseStorage implements IStorage {
     const blockMap: Record<string, { completed: number; total: number }> = {};
     const items: SummaryItem[] = [];
 
-    const now = new Date();
+    const now = Date.now();
 
     for (const med of meds) {
       for (const entry of med.timeEntries) {
+        const due = zonedTimeToMs(day, entry.time, user.timezone);
+        const log = logs.find(l => l.medicationId === med.id && l.scheduledTime === entry.time);
         total++;
         const block = getTimeBlock(entry.time);
         if (!blockMap[block]) blockMap[block] = { completed: 0, total: 0 };
         blockMap[block].total++;
 
-        const taken = logs.some(l => l.medicationId === med.id && l.scheduledTime === entry.time);
+        const taken = !!log;
         let status: SummaryItem["status"];
         if (taken) {
           completed++;
           blockMap[block].completed++;
           status = "taken";
         } else {
-          const [h, m] = entry.time.split(":").map(Number);
-          const scheduled = new Date();
-          scheduled.setHours(h, m, 0, 0);
-          if (now.getTime() - scheduled.getTime() > 60 * 60 * 1000) {
+          if (now - due > 60 * 60 * 1000 && wasExpected(due, med.createdAt)) {
             missed++;
             status = "missed";
           } else {
@@ -426,6 +442,8 @@ export class DatabaseStorage implements IStorage {
           scheduledTime: entry.time,
           block,
           taken,
+          logId: log?.id ?? null,
+          takenAt: log?.takenAt ?? null,
           status,
         });
       }
@@ -440,6 +458,7 @@ export class DatabaseStorage implements IStorage {
 
     return {
       user,
+      date: day,
       completed,
       pending: total - completed - missed,
       missed,
@@ -460,36 +479,24 @@ export class DatabaseStorage implements IStorage {
 
   // Streak (server-side port of MedicationContext.getStreak)
   async getUserStreak(userId: string): Promise<number> {
+    const user = await this.getUserById(userId);
     const meds = await this.getMedications(userId);
-    if (meds.length === 0) return 0;
+    if (!user || meds.length === 0) return 0;
 
+    const logged = new Set(
+      (await this.getDoseLogs(userId)).map(l => `${l.date}|${l.medicationId}|${l.scheduledTime}`),
+    );
+    const today = dateInZone(new Date(), user.timezone);
     let streak = 0;
-    const today = new Date();
 
     for (let i = 0; i <= 365; i++) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split("T")[0];
-      const dayLogs = await this.getDoseLogs(userId, dateStr);
-
-      let allTaken = true;
-      let anyActive = false;
-
-      for (const med of meds) {
-        const createdDate = new Date(med.createdAt).toISOString().split("T")[0];
-        if (createdDate > dateStr) continue;
-        anyActive = true;
-        for (const entry of med.timeEntries) {
-          const taken = dayLogs.some(l => l.medicationId === med.id && l.scheduledTime === entry.time);
-          if (!taken) { allTaken = false; break; }
-        }
-        if (!allTaken) break;
-      }
-
-      if (!anyActive) continue;
-      if (i === 0 && !allTaken) continue;
-      if (allTaken) { streak++; }
-      else if (i > 0) { break; }
+      const date = addDays(today, -i);
+      const doses = meds.flatMap(med => med.timeEntries
+        .filter(entry => wasExpected(zonedTimeToMs(date, entry.time, user.timezone), med.createdAt))
+        .map(entry => `${date}|${med.id}|${entry.time}`));
+      if (doses.length === 0) continue;
+      if (doses.every(d => logged.has(d))) streak++;
+      else if (i > 0) break;
     }
     return streak;
   }
